@@ -74,11 +74,11 @@ const DRM_FORMAT_GR1616: u32 = fourcc(b"GR32");
 /// The EGL calls used, from libEGL.so.1.
 struct Egl {
     _lib: libloading::Library,
-    get_proc_address: unsafe extern "C" fn(*const i8) -> *mut c_void,
+    get_proc_address: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void,
     get_display: unsafe extern "C" fn(*mut c_void) -> EGLDisplay,
     initialize: unsafe extern "C" fn(EGLDisplay, *mut EGLint, *mut EGLint) -> EGLBoolean,
     terminate: unsafe extern "C" fn(EGLDisplay) -> EGLBoolean,
-    query_string: unsafe extern "C" fn(EGLDisplay, EGLint) -> *const i8,
+    query_string: unsafe extern "C" fn(EGLDisplay, EGLint) -> *const std::ffi::c_char,
     bind_api: unsafe extern "C" fn(EGLenum) -> EGLBoolean,
     choose_config: unsafe extern "C" fn(EGLDisplay, *const EGLint, *mut EGLConfig, EGLint, *mut EGLint) -> EGLBoolean,
     get_config_attrib: unsafe extern "C" fn(EGLDisplay, EGLConfig, EGLint, *mut EGLint) -> EGLBoolean,
@@ -144,7 +144,7 @@ impl Xlib {
         // SAFETY: XOpenDisplay / XCloseDisplay with their Xlib signatures.
         unsafe {
             let lib = libloading::Library::new("libX11.so.6").context("libX11.so.6 isn't installed")?;
-            let open: unsafe extern "C" fn(*const i8) -> *mut c_void = *lib.get(b"XOpenDisplay\0")?;
+            let open: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void = *lib.get(b"XOpenDisplay\0")?;
             let close: unsafe extern "C" fn(*mut c_void) -> i32 = *lib.get(b"XCloseDisplay\0")?;
             let display = open(std::ptr::null());
             if display.is_null() {
@@ -789,7 +789,7 @@ impl Drop for Gl {
     }
 }
 
-fn cstr(p: *const i8) -> String {
+fn cstr(p: *const std::ffi::c_char) -> String {
     if p.is_null() {
         return String::new();
     }
