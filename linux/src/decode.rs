@@ -3,10 +3,17 @@
 //! the compositor shows those right, turned into RGB on the GPU first where it doesn't (see
 //! `rgb_output`).
 
-use std::{ffi::CString, os::fd::RawFd, ptr};
+use std::{
+    ffi::CString,
+    os::fd::RawFd,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{anyhow, bail, Result};
 use ffmpeg_sys_next::*;
+
+use crate::egl::{DRM_FORMAT_ARGB8888, DRM_FORMAT_R16, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
 
 // libavutil/hwcontext_drm.h (not covered by ffmpeg-sys bindings).
 const AV_DRM_MAX_PLANES: usize = 4;
@@ -40,12 +47,6 @@ type libc_int = std::os::raw::c_int;
 
 pub const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 pub const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
-const DRM_FORMAT_R16: u32 = u32::from_le_bytes(*b"R16 ");
-
-const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
-const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
-/// RGBA in memory (a CPU picture for the X11 frontend).
-const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 
 /// Whether pictures go to the compositor as RGB instead of the decoder's own YUV. Hyprland takes
 /// YUV buffers (NV12 and P010 alike) and then draws only their brightness plane, as red: there
@@ -94,6 +95,9 @@ pub struct GpuFrame {
     /// 4), RGBA for the X11 frontend's textures and BGRA (wl_shm's XRGB8888) for Wayland's
     /// shared memory, and no planes in GPU memory.
     pub cpu_rgba: Option<Vec<u8>>,
+    /// Converted to RGB with OpenGL ES (glrgb.rs): the memory `planes` points into, given back
+    /// for the next picture once this frame is dropped. Only held, never read.
+    _hold: Option<std::sync::Arc<crate::glrgb::Slot>>,
 }
 
 // The AVFrame is exclusively owned; FFmpeg frames are safe to move between threads.
@@ -289,6 +293,18 @@ pub struct Decoder {
     software_ok: bool,
     /// CPU pictures go out as BGRA (Wayland) rather than RGBA (X11).
     cpu_bgra: bool,
+    /// The render node VA-API decodes on (where OpenGL ES converts, when VA-API can't).
+    render_node: String,
+    /// This decoder's pictures go through OpenGL ES (scale_vaapi failed for it).
+    use_gl: bool,
+    gl_rgb: Option<crate::glrgb::GlToRgb>,
+    /// The CPU converter of pictures read back (export_read_back), kept apart from `sws`, whose
+    /// being set means the decoder itself is on the CPU.
+    read_back_sws: Option<*mut SwsContext>,
+    /// Reading pictures back failed too: nothing left to show them with (said once).
+    read_back_failed: bool,
+    /// OpenGL ES can't convert here either: pictures are read back and converted on the CPU.
+    gl_failed: bool,
 }
 
 unsafe impl Send for Decoder {}
@@ -317,6 +333,36 @@ fn padded_row(w: i32) -> usize {
     (w as usize * 4 + 63) & !63
 }
 
+/// A picture mapped to DRM PRIME: its planes in order, and its format. VA-API exports NV12 either
+/// as one layer with two planes or as two single-plane layers (R8 + GR88, or R16 + GR1616 for
+/// P010); either way the planes in order form the picture.
+fn drm_planes(desc: &AVDRMFrameDescriptor) -> (Vec<Plane>, u32) {
+    let mut planes = Vec::new();
+    for l in &desc.layers[..desc.nb_layers as usize] {
+        for p in &l.planes[..l.nb_planes as usize] {
+            let obj = &desc.objects[p.object_index as usize];
+            planes.push(Plane { fd: obj.fd, offset: p.offset as u32, stride: p.pitch as u32, modifier: obj.format_modifier });
+        }
+    }
+    let format = if desc.nb_layers == 1 && desc.layers[0].format == DRM_FORMAT_ARGB8888 {
+        // A converted picture has no transparency to show.
+        DRM_FORMAT_XRGB8888
+    } else if desc.nb_layers == 1 {
+        desc.layers[0].format
+    } else if desc.layers[0].format == DRM_FORMAT_R16 {
+        DRM_FORMAT_P010
+    } else {
+        DRM_FORMAT_NV12
+    };
+    (planes, format)
+}
+
+/// VA-API turned out to have no video processing (scale_vaapi failed before it ever worked):
+/// every window's pictures go through OpenGL ES (glrgb.rs) from then on, without trying it again.
+static NO_VPP: AtomicBool = AtomicBool::new(false);
+/// scale_vaapi has worked in this process: a later failure is that window's alone.
+static VPP_WORKED: AtomicBool = AtomicBool::new(false);
+
 impl Decoder {
     /// `render_node` is the DRM render node of the GPU the compositor scans out from.
     pub fn new(render_node: &str) -> Result<Self> {
@@ -344,7 +390,23 @@ impl Decoder {
             if r < 0 {
                 bail!("avcodec_open2 failed ({r})");
             }
-            Ok(Decoder { ctx, hw_device, pkt: av_packet_alloc(), frame: av_frame_alloc(), logged: false, to_rgb: None, sws: None, software_ok: false, cpu_bgra: false })
+            Ok(Decoder {
+                ctx,
+                hw_device,
+                pkt: av_packet_alloc(),
+                frame: av_frame_alloc(),
+                logged: false,
+                to_rgb: None,
+                sws: None,
+                software_ok: false,
+                cpu_bgra: false,
+                render_node: render_node.to_string(),
+                use_gl: false,
+                gl_rgb: None,
+                read_back_sws: None,
+                read_back_failed: false,
+                gl_failed: false,
+            })
         }
     }
 
@@ -391,6 +453,12 @@ impl Decoder {
                 sws: Some(ptr::null_mut()),
                 software_ok: true,
                 cpu_bgra: false,
+                render_node: String::new(),
+                use_gl: false,
+                gl_rgb: None,
+                read_back_sws: None,
+                read_back_failed: false,
+                gl_failed: false,
             })
         }
     }
@@ -450,12 +518,15 @@ impl Decoder {
                 full_range: true,
                 rgb: true,
                 cpu_rgba: Some(rgba),
+                _hold: None,
             })
         }
     }
 
-    /// Decodes one access unit (Annex B). Returns the frame if one is ready.
-    pub fn decode(&mut self, data: &[u8], capture_us: u64) -> Result<Option<GpuFrame>> {
+    /// Decodes one access unit (Annex B). Returns the frame if one is ready. `full_range`: the
+    /// Mac's word on the stream's range (FFmpeg's VA-API frames don't always carry it), for the
+    /// pictures converted here.
+    pub fn decode(&mut self, data: &[u8], capture_us: u64, full_range: bool) -> Result<Option<GpuFrame>> {
         unsafe {
             av_packet_unref(self.pkt);
             if av_new_packet(self.pkt, data.len() as i32) < 0 {
@@ -483,31 +554,159 @@ impl Decoder {
                     self.sws = Some(ptr::null_mut());
                 }
                 let exported = if self.sws.is_some() {
-                    self.export_cpu(capture_us)
+                    self.export_cpu(capture_us).map(Some)
                 } else if rgb_output() {
-                    self.export_rgb(capture_us)
+                    self.export_rgb(capture_us, full_range)
                 } else {
-                    self.export(self.frame, capture_us)
+                    self.export(self.frame, capture_us).map(Some)
                 };
                 av_frame_unref(self.frame);
-                out = Some(exported?);
+                // None: decoded, but not shown (see export_gl).
+                if let Some(f) = exported? {
+                    out = Some(f);
+                }
             }
             Ok(out)
         }
     }
 
     /// The decoded picture converted to RGB, then exported like any other.
-    unsafe fn export_rgb(&mut self, capture_us: u64) -> Result<GpuFrame> {
+    unsafe fn export_rgb(&mut self, capture_us: u64, full_range: bool) -> Result<Option<GpuFrame>> {
         unsafe {
+            if self.use_gl || NO_VPP.load(Ordering::Relaxed) {
+                return self.export_gl(capture_us, full_range);
+            }
+            // The Mac knows the stream's range; FFmpeg's VA-API frames don't always say.
+            (*self.frame).color_range = if full_range { AVColorRange::AVCOL_RANGE_JPEG } else { AVColorRange::AVCOL_RANGE_MPEG };
             if self.to_rgb.as_ref().is_none_or(|c| c.made_for != ToRgb::key(self.frame)) {
                 self.to_rgb = None;
-                self.to_rgb = Some(ToRgb::new(self.frame)?);
+                match ToRgb::new(self.frame) {
+                    Ok(c) => {
+                        VPP_WORKED.store(true, Ordering::Relaxed);
+                        self.to_rgb = Some(c);
+                    }
+                    Err(e) => {
+                        // A driver without VA-API video processing (Asahi's libva-v4l2-request):
+                        // OpenGL ES does it, for every window from here on. Where it has worked
+                        // before, only for this one.
+                        log::warn!("{e:#}: converting with OpenGL ES instead");
+                        if !VPP_WORKED.load(Ordering::Relaxed) {
+                            NO_VPP.store(true, Ordering::Relaxed);
+                        }
+                        self.use_gl = true;
+                        return self.export_gl(capture_us, full_range);
+                    }
+                }
             }
             let Some(converter) = self.to_rgb.as_mut() else { bail!("no RGB converter") };
             let rgb = converter.convert(self.frame)?;
             let exported = self.export(rgb, capture_us);
             av_frame_unref(rgb);
-            exported
+            exported.map(Some)
+        }
+    }
+
+    /// The decoded picture converted to RGB with OpenGL ES (glrgb.rs), where VA-API can't; read
+    /// back and converted on the CPU where OpenGL ES can't either. None: every RGB picture is
+    /// still with the compositor, so this one is skipped (the next one comes soon; asking for a
+    /// keyframe wouldn't help).
+    unsafe fn export_gl(&mut self, capture_us: u64, full_range: bool) -> Result<Option<GpuFrame>> {
+        unsafe {
+            if self.gl_rgb.is_none() && !self.gl_failed {
+                match crate::glrgb::GlToRgb::new(&self.render_node) {
+                    Ok(c) => self.gl_rgb = Some(c),
+                    Err(e) => {
+                        log::warn!("RGB with OpenGL ES: {e:#}: converting on the CPU instead");
+                        self.gl_failed = true;
+                    }
+                }
+            }
+            let Some(converter) = self.gl_rgb.as_mut() else { return self.export_read_back(capture_us, full_range) };
+            let mut drm = av_frame_alloc();
+            (*drm).format = AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
+            let r = av_hwframe_map(drm, self.frame, AV_HWFRAME_MAP_READ as i32);
+            if r < 0 {
+                av_frame_free(&mut drm);
+                bail!("av_hwframe_map to DRM PRIME failed ({r})");
+            }
+            let (planes, format) = drm_planes(&*((*drm).data[0] as *const AVDRMFrameDescriptor));
+            let (w, h) = ((*self.frame).width as u32, (*self.frame).height as u32);
+            let pic = crate::glrgb::Picture { size: (w, h), format, planes: &planes, full_range };
+            let converted = converter.convert(&pic);
+            av_frame_free(&mut drm);
+            let slot = match converted {
+                Ok(Some(slot)) => slot,
+                Ok(None) => {
+                    log::debug!("every RGB picture is still with the compositor: one skipped");
+                    return Ok(None);
+                }
+                Err(e) => {
+                    // Not worth a keyframe: the decoding was fine, and the next picture would
+                    // fail the same way.
+                    log::warn!("RGB with OpenGL ES: {e:#}: converting on the CPU from now on");
+                    self.gl_rgb = None;
+                    self.gl_failed = true;
+                    return self.export_read_back(capture_us, full_range);
+                }
+            };
+            if !self.logged {
+                self.logged = true;
+                let f = &*self.frame;
+                log::info!(
+                    "decoded {} (FFmpeg says range {:?} matrix {:?}, the Mac {}), shown as {} via OpenGL ES",
+                    String::from_utf8_lossy(&format.to_le_bytes()), f.color_range, f.colorspace,
+                    if full_range { "full" } else { "limited" }, String::from_utf8_lossy(&slot.format.to_le_bytes())
+                );
+            }
+            Ok(Some(GpuFrame {
+                decoded_at: std::time::Instant::now(),
+                source: av_frame_clone(self.frame),
+                width: w,
+                height: h,
+                content: (w, h),
+                frame: ptr::null_mut(),
+                format: slot.format,
+                planes: slot.planes(),
+                capture_us,
+                dark_titlebar: true,
+                px_per_pt: 0,
+                full_range,
+                rgb: true,
+                cpu_rgba: None,
+                _hold: Some(slot),
+            }))
+        }
+    }
+
+    /// The decoded picture copied out of GPU memory and converted on the CPU, as a CPU-decoded one
+    /// would be: the last resort, where neither VA-API nor OpenGL ES can make it RGB. None: that
+    /// failed too (said once; a keyframe wouldn't help).
+    unsafe fn export_read_back(&mut self, capture_us: u64, full_range: bool) -> Result<Option<GpuFrame>> {
+        unsafe {
+            if self.read_back_failed {
+                return Ok(None);
+            }
+            let mut sw = av_frame_alloc();
+            let r = av_hwframe_transfer_data(sw, self.frame, 0);
+            if r < 0 {
+                av_frame_free(&mut sw);
+                log::error!("reading pictures back from the GPU failed ({r}): this window can't be shown");
+                self.read_back_failed = true;
+                return Ok(None);
+            }
+            if self.read_back_sws.is_none() {
+                log::info!("pictures read back from the GPU and converted to RGB on the CPU");
+                // export_cpu's own first line would say the decoding is on the CPU: it isn't.
+                self.logged = true;
+            }
+            (*sw).color_range = if full_range { AVColorRange::AVCOL_RANGE_JPEG } else { AVColorRange::AVCOL_RANGE_MPEG };
+            std::mem::swap(&mut self.frame, &mut sw);
+            std::mem::swap(&mut self.sws, &mut self.read_back_sws);
+            let exported = self.export_cpu(capture_us);
+            std::mem::swap(&mut self.sws, &mut self.read_back_sws);
+            std::mem::swap(&mut self.frame, &mut sw);
+            av_frame_free(&mut sw);
+            exported.map(Some)
         }
     }
 
@@ -522,31 +721,7 @@ impl Decoder {
                 return Err(anyhow!("av_hwframe_map to DRM PRIME failed ({r})"));
             }
             let desc = &*((*drm).data[0] as *const AVDRMFrameDescriptor);
-            // VA-API exports NV12 either as one layer with two planes or as two single-plane
-            // layers (R8 + GR88). Either way the planes in order form an NV12 buffer.
-            let mut planes = Vec::new();
-            for l in &desc.layers[..desc.nb_layers as usize] {
-                for p in &l.planes[..l.nb_planes as usize] {
-                    let obj = &desc.objects[p.object_index as usize];
-                    planes.push(Plane {
-                        fd: obj.fd,
-                        offset: p.offset as u32,
-                        stride: p.pitch as u32,
-                        modifier: obj.format_modifier,
-                    });
-                }
-            }
-            // Two single-plane layers: R8 + GR88 is NV12, R16 + GR1616 is P010 (10-bit video).
-            let format = if desc.nb_layers == 1 && desc.layers[0].format == DRM_FORMAT_ARGB8888 {
-                // A converted picture has no transparency to show.
-                DRM_FORMAT_XRGB8888
-            } else if desc.nb_layers == 1 {
-                desc.layers[0].format
-            } else if desc.layers[0].format == DRM_FORMAT_R16 {
-                DRM_FORMAT_P010
-            } else {
-                DRM_FORMAT_NV12
-            };
+            let (planes, format) = drm_planes(desc);
             if !self.logged {
                 self.logged = true;
                 let f = &*self.frame;
@@ -572,6 +747,7 @@ impl Decoder {
                 full_range: (*self.frame).color_range == AVColorRange::AVCOL_RANGE_JPEG,
                 rgb: shown != self.frame,
                 cpu_rgba: None,
+                _hold: None,
             })
         }
     }
@@ -587,6 +763,9 @@ impl Drop for Decoder {
                 av_buffer_unref(&mut self.hw_device);
             }
             if let Some(ctx) = self.sws.filter(|c| !c.is_null()) {
+                sws_freeContext(ctx);
+            }
+            if let Some(ctx) = self.read_back_sws.filter(|c| !c.is_null()) {
                 sws_freeContext(ctx);
             }
         }
@@ -687,20 +866,7 @@ pub fn synthetic_frame(
         }
         // As Decoder::export reads them.
         let desc = &*((*drm).data[0] as *const AVDRMFrameDescriptor);
-        let mut planes = Vec::new();
-        for l in &desc.layers[..desc.nb_layers as usize] {
-            for p in &l.planes[..l.nb_planes as usize] {
-                let obj = &desc.objects[p.object_index as usize];
-                planes.push(Plane { fd: obj.fd, offset: p.offset as u32, stride: p.pitch as u32, modifier: obj.format_modifier });
-            }
-        }
-        let format = if desc.nb_layers == 1 {
-            desc.layers[0].format
-        } else if desc.layers[0].format == DRM_FORMAT_R16 {
-            DRM_FORMAT_P010
-        } else {
-            DRM_FORMAT_NV12
-        };
+        let (planes, format) = drm_planes(desc);
         Ok(GpuFrame {
             decoded_at: std::time::Instant::now(),
             source: hw,
@@ -716,6 +882,7 @@ pub fn synthetic_frame(
             full_range,
             rgb: false,
             cpu_rgba: None,
+            _hold: None,
         })
     }
 }
