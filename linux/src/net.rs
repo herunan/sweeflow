@@ -1548,7 +1548,7 @@ async fn video_task(wid: u32, mut rx: quinn::RecvStream, ui: UiTx, render_node: 
                     }
                 }
                 let t0 = std::time::Instant::now();
-                let decoded = dec.as_mut().unwrap().decode(&f.data, f.capture_us);
+                let decoded = dec.as_mut().unwrap().decode(&f.data, f.capture_us, f.full_range);
                 if let Some(a) = arrived.remove(&f.capture_us) {
                     let total = a.elapsed().as_micros();
                     n += 1;
